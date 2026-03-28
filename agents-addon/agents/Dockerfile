@@ -1,0 +1,351 @@
+ARG BUILD_FROM
+FROM ${BUILD_FROM}
+
+# Labels
+LABEL maintainer="John Callen"
+LABEL org.opencontainers.image.title="Agents CLI for Home Assistant"
+LABEL org.opencontainers.image.description="Multi-agent CLI (vibe, cursor, opencode) with web terminal and HA integration"
+LABEL org.opencontainers.image.source="https://github.com/jcallen/agents-hass-addon"
+LABEL org.opencontainers.image.licenses="MIT"
+
+# Environment setup
+ENV \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    TERM=xterm-256color
+
+# Install system dependencies (ttyd installed separately as static binary)
+RUN apk add --no-cache \
+    bash \
+    curl \
+    git \
+    github-cli \
+    jq \
+    nodejs \
+    npm \
+    openssh-client \
+    libstdc++ \
+    ncurses \
+    vim \
+    nano \
+    tmux \
+    coreutils \
+    findutils \
+    grep \
+    sed \
+    gawk \
+    ca-certificates \
+    openssl \
+    ripgrep \
+    p7zip \
+    socat \
+    docker-cli \
+    python3 \
+    py3-pip \
+    && update-ca-certificates
+
+# Install ttyd static binary (avoids libwebsockets issues)
+ARG BUILD_ARCH
+RUN case "${BUILD_ARCH}" in \
+        amd64) TTYD_ARCH="x86_64" ;; \
+        aarch64) TTYD_ARCH="aarch64" ;; \
+        armv7|armhf) TTYD_ARCH="armhf" ;; \
+        i386) TTYD_ARCH="i686" ;; \
+        *) TTYD_ARCH="x86_64" ;; \
+    esac && \
+    curl -fsSL "https://github.com/tsl0922/ttyd/releases/download/1.7.7/ttyd.${TTYD_ARCH}" -o /usr/bin/ttyd && \
+    chmod +x /usr/bin/ttyd
+
+# Install hass-mcp for Home Assistant integration and pymodbus for Modbus operations
+RUN pip3 install --no-cache-dir --break-system-packages hass-mcp pymodbus pyserial
+
+# Install mbpoll (Modbus command line tool) from source
+RUN apk add --no-cache --virtual .build-deps \
+    build-base \
+    cmake \
+    libmodbus-dev \
+    && git clone https://github.com/epsilonrt/mbpoll.git /tmp/mbpoll \
+    && cd /tmp/mbpoll \
+    && mkdir build && cd build \
+    && cmake .. \
+    && make \
+    && make install \
+    && cd / \
+    && rm -rf /tmp/mbpoll \
+    && apk del .build-deps \
+    && apk add --no-cache libmodbus
+
+# Install Home Assistant CLI (ha command)
+RUN case "${BUILD_ARCH}" in \
+        amd64) HA_ARCH="amd64" ;; \
+        aarch64) HA_ARCH="aarch64" ;; \
+        armv7|armhf) HA_ARCH="armhf" ;; \
+        i386) HA_ARCH="i386" ;; \
+        *) HA_ARCH="amd64" ;; \
+    esac && \
+    curl -fsSL "https://github.com/home-assistant/cli/releases/latest/download/ha_${HA_ARCH}" -o /usr/local/bin/ha && \
+    chmod +x /usr/local/bin/ha
+
+# Install all supported agents (they will be configured at runtime based on user selection)
+# Install vibe agent
+RUN npm install -g @mistralai/vibe-cli || echo "vibe installation failed, continuing..."
+
+# Install cursor CLI
+RUN curl -fsSL https://cursor.sh/install.sh | sh || echo "cursor installation failed, continuing..."
+
+# Install opencode CLI via npm
+RUN npm install -g opencode-ai || echo "opencode installation failed, continuing..."
+
+# Create necessary directories
+RUN mkdir -p \
+    /homeassistant \
+    /root/.config \
+    /root/.local/bin \
+    /root/.vibe \
+    /root/.cursor \
+    /root/.opencode
+
+# Configure tmux with large scrollback buffer and scroll support
+RUN cat > /root/.tmux.conf << 'EOF'
+set -g history-limit 20000
+# Disable alternate screen buffer to allow terminal scrollback
+set -ga terminal-overrides ',xterm*:smcup@:rmcup@'
+# Enable mouse support for scrolling (but may affect copy/paste)
+set -g mouse on
+# Bind mouse wheel to scroll through history in copy mode
+bind -n WheelUpPane if-shell -F -t = "#{mouse_any_flag}" "send-keys -M" "if -Ft= '#{pane_in_mode}' 'send-keys -M' 'select-pane -t=; copy-mode -e; send-keys -M'"
+bind -n WheelDownPane select-pane -t=; send-keys -M
+EOF
+
+# Configure bash with aliases and prompt
+RUN cat > /root/.bashrc << 'EOF'
+export TERM=xterm-256color
+export LANG=C.UTF-8
+
+# Dynamic prompt based on selected agent
+setup_agent_prompt() {
+    local agent=$(jq -r '.agent_type // "vibe"' /data/options.json 2>/dev/null || echo "vibe")
+    case "$agent" in
+        vibe) PS1='\['\033[1;36m\]vibe\['\033[0m\]:\['\033[1;34m\]\w\['\033[0m\]\$ ' ;;
+        cursor) PS1='\['\033[1;35m\]cursor\['\033[0m\]:\['\033[1;34m\]\w\['\033[0m\]\$ ' ;;
+        opencode) PS1='\['\033[1;32m\]opencode\['\033[0m\]:\['\033[1;34m\]\w\['\033[0m\]\$ ' ;;
+        *) PS1='\['\033[1;36m\]agent\['\033[0m\]:\['\033[1;34m\]\w\['\033[0m\]\$ ' ;;
+    esac
+}
+
+# Set up agent-specific aliases and environment
+setup_agent_environment() {
+    local agent=$(jq -r '.agent_type // "vibe"' /data/options.json 2>/dev/null || echo "vibe")
+    local api_key=""
+    
+    case "$agent" in
+        vibe)
+            api_key=$(jq -r '.vibe_api_key // ""' /data/options.json 2>/dev/null || echo "")
+            if [ -n "$api_key" ]; then
+                export VIBE_API_KEY="$api_key"
+            fi
+            alias agent='vibe'
+            alias agent-continue='vibe --continue'
+            ;;
+        cursor)
+            api_key=$(jq -r '.cursor_api_key // ""' /data/options.json 2>/dev/null || echo "")
+            if [ -n "$api_key" ]; then
+                export CURSOR_API_KEY="$api_key"
+            fi
+            alias agent='cursor'
+            alias agent-continue='cursor --continue'
+            ;;
+        opencode)
+            api_key=$(jq -r '.opencode_api_key // ""' /data/options.json 2>/dev/null || echo "")
+            if [ -n "$api_key" ]; then
+                export OPENCODE_API_KEY="$api_key"
+            fi
+            alias agent='opencode'
+            alias agent-continue='opencode --continue'
+            ;;
+    esac
+}
+
+# Common aliases
+alias ll='ls -la'
+alias ha-config='cd /homeassistant'
+alias ha-logs='cat /homeassistant/home-assistant.log 2>/dev/null || echo "Log not found"'
+
+# Set up agent environment when bash starts
+setup_agent_prompt
+setup_agent_environment
+EOF
+
+# Ensure .bashrc is sourced for login shells too
+RUN echo 'source ~/.bashrc' > /root/.profile
+
+# Set up PATH
+ENV PATH="/root/.local/bin:/usr/local/bin:${PATH}"
+
+# Set working directory
+WORKDIR /homeassistant
+
+# Health check
+HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
+    CMD curl -sf http://localhost:7681/ || exit 1
+
+# Startup script that reads config and persists agent configuration
+ENTRYPOINT []
+CMD ["/bin/bash", "-c", "\
+  export HA_TOKEN=\"$SUPERVISOR_TOKEN\" && \
+  export HA_URL=\"http://supervisor/core\" && \
+  PERSIST_DIR=/homeassistant/.agents && \
+  mkdir -p $PERSIST_DIR/config /root/.config && \
+  printf '%s\n' \
+    '# Agents CLI - Home Assistant Add-on' \
+    '' \
+    '## Path Mapping' \
+    '' \
+    'In this add-on container, paths are mapped differently than HA Core:' \
+    '- \`/homeassistant\` = HA config directory (equivalent to \`/config\` in HA Core)' \
+    '- \`/config\` does NOT exist - always use \`/homeassistant\`' \
+    '' \
+    'When users mention \`/config/...\`, translate to \`/homeassistant/...\`' \
+    '' \
+    '## Available Paths' \
+    '' \
+    '| Path | Description | Access |' \
+    '|------|-------------|--------|' \
+    '| \`/homeassistant\` | HA configuration | read-write |' \
+    '| \`/share\` | Shared folder | read-write |' \
+    '| \`/media\` | Media files | read-write |' \
+    '| \`/ssl\` | SSL certificates | read-only |' \
+    '| \`/backup\` | Backups | read-only |' \
+    '' \
+    '## Home Assistant Integration' \
+    '' \
+    'Use the \`homeassistant\` MCP server to query entities and call services.' \
+    '' \
+    '## Reading Home Assistant Logs' \
+    '' \
+    '**Log levels (from most to least verbose):**' \
+    '- \`debug\` - Only shown if explicitly enabled in configuration.yaml' \
+    '- \`info\` - General information, shown by default' \
+    '- \`warning\` - Warnings, always shown' \
+    '- \`error\` - Errors, always shown' \
+    '' \
+    '**Commands to read logs:**' \
+    '\`\`\`bash' \
+    '# View recent logs (ha CLI)' \
+    'ha core logs 2>&1 | tail -100' \
+    '' \
+    '# Filter by keyword' \
+    'ha core logs 2>&1 | grep -i keyword' \
+    '' \
+    '# Filter errors only' \
+    'ha core logs 2>&1 | grep -iE \"(error|exception)\"' \
+    '' \
+    '# Alternative: read log file directly' \
+    'tail -100 /homeassistant/home-assistant.log' \
+    '\`\`\`' \
+    '' \
+    '**To enable debug logging for an integration**, add to \`configuration.yaml\`:' \
+    '\`\`\`yaml' \
+    'logger:' \
+    '  default: info' \
+    '  logs:' \
+    '    custom_components.YOUR_INTEGRATION: debug' \
+    '\`\`\`' \
+    '' \
+    '**Key insight:** \`_LOGGER.debug()\` calls are invisible unless the logger level is set to debug. Use \`_LOGGER.info()\` or \`_LOGGER.warning()\` for logs that should always appear.' \
+    > $PERSIST_DIR/AGENTS.md && \
+  
+  # Set up agent-specific persistence based on selected agent
+  AGENT_TYPE=$(jq -r '.agent_type // "vibe"' /data/options.json 2>/dev/null || echo "vibe")
+  
+  case "$AGENT_TYPE" in
+    vibe)
+      if [ ! -L /root/.vibe ]; then rm -rf /root/.vibe; ln -s $PERSIST_DIR /root/.vibe; fi
+      if [ ! -L /root/.config/vibe ]; then rm -rf /root/.config/vibe; ln -s $PERSIST_DIR/config /root/.config/vibe; fi
+      ;;
+    cursor)
+      if [ ! -L /root/.cursor ]; then rm -rf /root/.cursor; ln -s $PERSIST_DIR /root/.cursor; fi
+      if [ ! -L /root/.config/cursor ]; then rm -rf /root/.config/cursor; ln -s $PERSIST_DIR/config /root/.config/cursor; fi
+      ;;
+    opencode)
+      if [ ! -L /root/.opencode ]; then rm -rf /root/.opencode; ln -s $PERSIST_DIR /root/.opencode; fi
+      if [ ! -L /root/.config/opencode ]; then rm -rf /root/.config/opencode; ln -s $PERSIST_DIR/config /root/.config/opencode; fi
+      ;;
+  esac
+  
+  # Read configuration options
+  FONT_SIZE=$(jq -r '.terminal_font_size // 14' /data/options.json)
+  THEME=$(jq -r '.terminal_theme // "dark"' /data/options.json)
+  SESSION_PERSIST=$(jq -r '.session_persistence // true' /data/options.json)
+  ENABLE_MCP=$(jq -r '.enable_mcp // true' /data/options.json)
+  ENABLE_PLAYWRIGHT=$(jq -r '.enable_playwright_mcp // false' /data/options.json)
+  PLAYWRIGHT_HOST=$(jq -r '.playwright_cdp_host // ""' /data/options.json)
+  AUTO_UPDATE=$(jq -r '.auto_update // true' /data/options.json)
+  
+  # Auto-update agents if enabled
+  if [ "$AUTO_UPDATE" = "true" ]; then
+    echo '[INFO] Checking for agent updates...'
+    case "$AGENT_TYPE" in
+      vibe)
+        npm update -g @mistralai/vibe-cli 2>/dev/null || echo '[WARN] vibe update check failed, continuing...'
+        ;;
+      cursor)
+        # Cursor has auto-update built-in, but we can check version
+        cursor --version >/dev/null 2>&1 || echo '[WARN] cursor check failed, continuing...'
+        ;;
+      opencode)
+        # Placeholder for opencode update
+        echo '[INFO] opencode update check not yet implemented'
+        ;;
+    esac
+  fi
+  
+  # Configure MCP integration
+  if [ "$ENABLE_MCP" = "true" ]; then
+    echo '[INFO] Configuring MCP with Home Assistant integration'
+    # Agent-specific MCP configuration would go here
+    # For now, we'll use a generic approach
+    : # Placeholder for agent-specific MCP setup
+  else
+    echo '[INFO] MCP disabled'
+  fi
+  
+  # Configure Playwright if enabled
+  if [ "$ENABLE_PLAYWRIGHT" = "true" ]; then
+    if [ -z "$PLAYWRIGHT_HOST" ]; then
+      echo '[INFO] Auto-detecting Playwright Browser hostname...'
+      PLAYWRIGHT_HOST=$(curl -s -H "Authorization: Bearer $SUPERVISOR_TOKEN" http://supervisor/addons | jq -r '.data.addons[] | select(.slug | endswith("playwright-browser") or endswith("_playwright-browser")) | .hostname' | head -1)
+      if [ -n "$PLAYWRIGHT_HOST" ] && [ "$PLAYWRIGHT_HOST" != "null" ]; then
+        echo "[INFO] Found Playwright Browser: $PLAYWRIGHT_HOST"
+      else
+        echo '[WARN] Playwright Browser add-on not found, using default hostname'
+        PLAYWRIGHT_HOST="playwright-browser"
+      fi
+    fi
+    echo "[INFO] Playwright MCP enabled (CDP: http://${PLAYWRIGHT_HOST}:9222)"
+  else
+    echo '[INFO] Playwright MCP disabled'
+  fi
+  
+  # Set terminal theme colors
+  if [ "$THEME" = "dark" ]; then
+    COLORS='background=#1e1e2e,foreground=#cdd6f4,cursor=#f5e0dc'
+  else
+    COLORS='background=#eff1f5,foreground=#4c4f69,cursor=#dc8a78'
+  fi
+  
+  # Set shell command based on session persistence
+  if [ "$SESSION_PERSIST" = "true" ]; then
+    SHELL_CMD='tmux new-session -A -s agents'
+  else
+    SHELL_CMD='bash --login'
+  fi
+  
+  cd /homeassistant && \
+  exec ttyd --port 7681 --writable --ping-interval 30 --max-clients 5 \
+    -t fontSize=$FONT_SIZE \
+    -t fontFamily=Monaco,Consolas,monospace \
+    -t scrollback=20000 \
+    -t "theme=$COLORS" \
+    $SHELL_CMD \
+"]
